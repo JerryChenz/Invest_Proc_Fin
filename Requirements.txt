@@ -1,0 +1,9 @@
+yfinance~=0.2.59
+yahooquery~=2.4.0
+fredapi~=0.5.2
+alpha_vantage~=3.0.0
+xlwings~=0.33.11
+pandas~=2.2.3
+numpy~=2.0.2
+openpyxl~=3.1.5
+requests~=2.32.3
