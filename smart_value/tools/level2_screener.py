@@ -5,81 +5,23 @@ import time
 import xlwings as xw
 
 """
-Script to scrape financial data from Yahoo Finance and calculate key metrics for a stock screener spreadsheet.
+Script to scrape financial data from Yahoo Finance and calculate Intrinsic Value
+for a financial stock screener using the Gordon Growth Model variant.
 
-This script performs the following main functions:
-1. Reads stock tickers from a specified sheet in the Excel file
-2. Retrieves financial data from Yahoo Finance with error handling
-3. Calculates fundamental analysis metrics with currency conversions
-4. Generates a combined quality ranking system
-5. Updates the specified sheet in the Excel spreadsheet with fresh data
-
-Input Requirements:
-- 'financial_models/level2_screener.xlsx' must exist
-- The specified sheet (hk_screener, cn_screener, or us_screener) must exist in the workbook
-- Tickers list starts in column B (row 2+) in the specified sheet
-- Excel file must have write permissions
-
-Output Details:
-- Updates columns C-R in the specified sheet with the following metrics:
-    C: Company Name
-    D: Industry
-    E: Market Price (local currency)
-    F: Market Currency
-    G: Market Capitalization
-    H: 52 Week High
-    I: 52 Week Low
-    J: percent_from_low
-    K: Dividend Yield (Dividend/Price)
-    L: EBIT (Earnings Before Interest & Taxes)
-    M: Invested Capital
-    N: Report Currency
-    O: FX Rate (Market/Report Currency)
-    P: EBIT/EV Ratio
-    Q: ROIC (Return on Invested Capital)
-    R: Combined Quality Ranking
-
-Key Implementation Details:
-- Data Retrieval:
-  - Uses yfinance with 3 retries (10s wait) per ticker
-  - Processes in batches of 10 with 1s delay between batches
-  - Handles missing data: NaN for numbers, 'N/A' for strings
-
-- Financial Calculations:
-  - EBIT = Total Revenue - Cost of Revenue - Operating Expenses
-  - Enterprise Value = Market Cap + Total Debt - Cash
-  - ROIC = EBIT / Invested Capital
-  - Dividend Yield = Annual Dividend Rate / Current Price
-
-- Currency Handling:
-  - Hard-coded USD rates: CNY=7.2, HKD=0.13, JPY=142.63
-  - Converts EBIT to report currency using FX rate
-  - Only supports USD/CNY/HKD/JPY conversions
-  - Excludes tickers with unsupported currencies from rankings
-
-- Quality Ranking System:
-  1. Calculates EBIT/EV and ROIC separately
-  2. Ranks both metrics (higher values better)
-  3. Sums individual ranks
-  4. Creates final ranking from summed ranks
-  5. Only includes tickers with valid FX rates and both metrics
-
-Technical Notes:
-- Requires xlwings Excel integration
-- Runs Excel in background (visible=False)
-- Preserves existing spreadsheet formatting
-- Saves and closes workbook properly on completion
-- Uses pandas for data manipulation
-- Implements NaN handling for financial calculations
-- User is prompted to choose which sheet to update
+Valuation Logic:
+Fair P/TBV ≈ (ROTCE - g) / (k - g)
+* Note: Due to yfinance limitations, Total Equity is used as a proxy for TBV, 
+  and standard Net Income is used for ROTCE (ROE).
 """
 
-# Global parameter for Excel file path
+# Global parameters
 EXCEL_FILE_PATH = 'financial_models/level2_screener.xlsx'
+COST_OF_EQUITY = 0.10  # k = 10%
+TERMINAL_GROWTH = 0.02  # g = 2%
 
 rate_to_usd = {
     'USD': 1.0,
-    'CNY': 1 / 7,
+    'CNY': 1 / 7.2,  # Updated to 7.2 based on original script hardcode notes
     'HKD': 0.13,
     'MOP': 0.12,
     'JPY': 1 / 142.63,
@@ -96,7 +38,7 @@ def get_exchange_rate(market_currency, report_currency):
 
 
 def get_ticker_data(ticker, retries=3, wait_time=10):
-    """Enhanced financial data retrieval with proper statement sorting."""
+    """Enhanced financial data retrieval fetching Net Income and Total Equity."""
     for attempt in range(retries):
         try:
             stock = yf.Ticker(ticker)
@@ -114,28 +56,32 @@ def get_ticker_data(ticker, retries=3, wait_time=10):
                 '52 week low': info.get('fiftyTwoWeekLow', np.nan),
                 'trailingAnnualDividendRate': info.get('trailingAnnualDividendRate', np.nan),
                 'Report Currency': info.get('financialCurrency', 'N/A'),
-                'Invested Capital': np.nan,
-                'Total Debt': np.nan,
-                'Cash': np.nan
+                'Net Income': np.nan,
+                'Total Equity': np.nan
             }
 
-            # Get and sort financial statements
+            # Get Net Income from Income Statement
             try:
                 financials = stock.financials.sort_index(axis=1, ascending=False)
                 if not financials.empty:
                     latest = financials.iloc[:, 0]
-                    data['EBIT'] = latest.get('EBIT', np.nan)
+                    data['Net Income'] = latest.get('Net Income', np.nan)
             except Exception as e:
                 print(f"Financials error for {ticker}: {e}")
 
-            # Get and sort balance sheet
+            # Get Total Equity from Balance Sheet
             try:
                 balance_sheet = stock.balance_sheet.sort_index(axis=1, ascending=False)
                 if not balance_sheet.empty:
                     latest_bs = balance_sheet.iloc[:, 0]
-                    data['Invested Capital'] = latest_bs.get('Invested Capital', np.nan)
-                    data['Total Debt'] = latest_bs.get('Total Debt', np.nan)
-                    data['Cash'] = latest_bs.get('Cash And Cash Equivalents', np.nan)
+                    # Try common keys for Equity
+                    equity = latest_bs.get('Stockholders Equity', np.nan)
+                    if pd.isna(equity):
+                        equity = latest_bs.get('Total Equity Gross Minority Interest', np.nan)
+                    if pd.isna(equity):
+                        equity = latest_bs.get('Common Stock Equity', np.nan)
+
+                    data['Total Equity'] = equity
             except Exception as e:
                 print(f"Balance sheet error for {ticker}: {e}")
 
@@ -147,10 +93,16 @@ def get_ticker_data(ticker, retries=3, wait_time=10):
 
 
 def update_level2_screener(sheet_name):
-    """Main update function with improved calculations for the specified sheet."""
+    """Main update function computing Intrinsic Value."""
     print("Connecting...")
     app = xw.App(visible=False)
-    wb = app.books.open(EXCEL_FILE_PATH)
+    try:
+        wb = app.books.open(EXCEL_FILE_PATH)
+    except Exception as e:
+        print(f"Failed to open workbook: {e}")
+        app.quit()
+        return
+
     try:
         sheet = wb.sheets[sheet_name]
     except KeyError:
@@ -159,10 +111,10 @@ def update_level2_screener(sheet_name):
         app.quit()
         return
 
-    # Clear existing data except row 1
+    # Clear existing data except row 1 (Columns C through R)
     sheet.range('C2:R1048576').clear_contents()
 
-    # Get tickers and process data
+    # Get tickers from column B
     tickers = sheet.range('B2').expand('down').value
     if not tickers:
         print("No tickers found.")
@@ -172,11 +124,13 @@ def update_level2_screener(sheet_name):
         return
     tickers = [tickers] if isinstance(tickers, str) else tickers
 
-    # Show progress while processing tickers
+    # Process data
     total = len(tickers)
     data_list = []
     print(f"Processing {total} tickers:")
     for idx, t in enumerate(tickers, 1):
+        if not t:  # Skip empty cells
+            continue
         print(f"\r  Progress: {idx}/{total} ({t})", end="")
         data = get_ticker_data(t)
         data_list.append(data)
@@ -184,51 +138,61 @@ def update_level2_screener(sheet_name):
 
     df = pd.DataFrame(data_list)
 
-    # Currency conversions and calculations
+    # 1. Base Currency and Metric Calculations
     df['FX Rate'] = df.apply(
-        lambda x: get_exchange_rate(x['Market Currency'], x['Report Currency']),
-        axis=1
+        lambda x: get_exchange_rate(x['Market Currency'], x['Report Currency']), axis=1
     )
-    df['Debt USD'] = df['Total Debt'] * df['FX Rate']
-    df['Cash USD'] = df['Cash'] * df['FX Rate']
-    df['Enterprise Value'] = df['Market Capitalization'] + df['Debt USD'] - df['Cash USD']
-
-    # Financial ratios
     df['Dividend Yield'] = df['trailingAnnualDividendRate'] / df['Market Price']
-    df['EBIT/EV'] = (df['EBIT'] * df['FX Rate']) / df['Enterprise Value'].replace(0, np.nan)
-    df['ROIC'] = df['EBIT'] / df['Invested Capital'].replace(0, np.nan)
 
-    # Quality ranking system
-    valid_mask = df[['EBIT/EV', 'ROIC']].notna().all(axis=1)
-    df['Combined Rank'] = np.nan
-    if valid_mask.any():
-        temp = df[valid_mask].copy()
-        temp['EBIT/EV Rank'] = temp['EBIT/EV'].rank(ascending=False, method='min')
-        temp['ROIC Rank'] = temp['ROIC'].rank(ascending=False, method='min')
-        temp['Total Rank'] = temp[['EBIT/EV Rank', 'ROIC Rank']].sum(axis=1)
-        df.loc[valid_mask, 'Combined Rank'] = temp['Total Rank'].rank(method='dense')
+    # Scale Total Equity to Billions for output format
+    df['Total Equity (B)'] = df['Total Equity'] / 1e9
 
-    # Add dummy column for percent_from_low to align output columns
+    # 2. Return on Tangible Common Equity (Proxy: Net Income / Total Equity)
+    df['ROTCE'] = df['Net Income'] / df['Total Equity'].replace(0, np.nan)
+
+    # 3. Valuation Math: Fair P/B = (ROTCE - g) / (k - g)
+    df['Fair P/B'] = (df['ROTCE'] - TERMINAL_GROWTH) / (COST_OF_EQUITY - TERMINAL_GROWTH)
+
+    # Calculate Total Equity Per Share (Adjusted to Market Currency)
+    # Total Equity per Share = (Total Equity * FX Rate) / (Market Cap / Price)
+    df['Equity Per Share'] = (df['Total Equity'] * df['FX Rate'] * df['Market Price']) / df[
+        'Market Capitalization'].replace(0, np.nan)
+
+    # Intrinsic Value = Fair P/B * Equity Per Share
+    df['Intrinsic Value'] = df['Fair P/B'] * df['Equity Per Share']
+
+    # 4. Upside/Downside Differential
+    df['% from Value'] = (df['Intrinsic Value'] - df['Market Price']) / df['Market Price'].replace(0, np.nan)
+
+    # Add dummy column for percent_from_low to align output columns for Excel formula
     df['percent_from_low'] = np.nan
 
-    # Write to Excel
+    # 5. Write to Excel mapping to columns C through R
     output_cols = [
         'Company Name', 'Industry', 'Market Price', 'Market Currency',
         'Market Capitalization', '52 week high', '52 week low', 'percent_from_low',
-        'Dividend Yield', 'EBIT', 'Invested Capital', 'Report Currency', 'FX Rate',
-        'EBIT/EV', 'ROIC', 'Combined Rank'
+        'Dividend Yield', 'Net Income', 'Total Equity (B)', 'Report Currency',
+        'FX Rate', 'ROTCE', 'Intrinsic Value', '% from Value'
     ]
+
+    # Fill missing columns with NaN to prevent KeyError if entirely missing
+    for col in output_cols:
+        if col not in df.columns:
+            df[col] = np.nan
+
     sheet.range('C2').options(index=False, header=False).value = df[output_cols].values
 
     # Insert formula in column J (percent_from_low)
-    if len(tickers) > 0:
-        last_row = 1 + len(tickers)
+    valid_tickers = [t for t in tickers if t]
+    if len(valid_tickers) > 0:
+        last_row = 1 + len(valid_tickers)
         j_range = f'J2:J{last_row}'
         sheet.range(j_range).formula = '=E2/I2-1'
 
     wb.save()
     wb.close()
     app.quit()
+    print(f"Update complete for '{sheet_name}'.")
 
 
 if __name__ == "__main__":
